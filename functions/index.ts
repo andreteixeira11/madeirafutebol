@@ -62,7 +62,13 @@ async function fetchWithRetry(url: string, attempts = 2): Promise<Response> {
   return lastResponse as Response;
 }
 
-/** Cache de edge por URL com TTL em segundos. */
+/**
+ * Cache de edge por URL com TTL em segundos.
+ *
+ * Além da cache fresca, guarda uma cópia de emergência com TTL longo:
+ * quando o site upstream falha (502/508 sob carga), servimos os últimos
+ * dados bons em vez de devolver um erro à app.
+ */
 async function cachedResponse(
   request: Request,
   ttlSeconds: number,
@@ -70,6 +76,10 @@ async function cachedResponse(
 ): Promise<Response> {
   const cache = caches.default;
   const cacheKey = new Request(request.url, { method: "GET" });
+  const backupKey = new Request(
+    `${request.url}${request.url.includes("?") ? "&" : "?"}rork-backup`,
+    { method: "GET" },
+  );
 
   try {
     const hit = await cache.match(cacheKey);
@@ -78,20 +88,37 @@ async function cachedResponse(
     // cache indisponível — segue para o fetch
   }
 
-  const response = await produce();
+  let response: Response;
+  try {
+    response = await produce();
+  } catch {
+    const backup = await cache.match(backupKey).catch(() => null);
+    if (backup) return withCors(backup);
+    return jsonResponse({ error: "upstream_unavailable" }, 502);
+  }
 
   if (response.ok) {
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", `public, max-age=${ttlSeconds}`);
-    const cacheable = new Response(response.clone().body, {
-      status: response.status,
-      headers,
-    });
     try {
-      await cache.put(cacheKey, cacheable);
+      await cache.put(
+        cacheKey,
+        new Response(response.clone().body, { status: response.status, headers }),
+      );
+      await cache.put(
+        backupKey,
+        new Response(response.clone().body, {
+          status: response.status,
+          headers: { ...headers, "Cache-Control": "public, max-age=86400" },
+        }),
+      );
     } catch {
       // falha ao cachear não deve quebrar a resposta
     }
+  } else {
+    // Upstream falhou: servir a última resposta boa, mesmo expirada
+    const backup = await cache.match(backupKey).catch(() => null);
+    if (backup) return withCors(backup);
   }
 
   return withCors(response);
@@ -118,8 +145,8 @@ export default {
         return jsonResponse({ error: "invalid_slug" }, 400);
       }
 
-      return cachedResponse(request, 30, async () => {
-        const upstream = await fetchWithRetry(`${SITE_BASE}/competicoes/${slug}/`);
+      return cachedResponse(request, 120, async () => {
+        const upstream = await fetchWithRetry(`${SITE_BASE}/competicao/${slug}/`);
         return new Response(upstream.body, {
           status: upstream.status,
           headers: { "Content-Type": "text/html; charset=utf-8" },

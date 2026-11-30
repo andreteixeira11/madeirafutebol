@@ -35,14 +35,15 @@ function stripHtmlTags(value: string): string {
 }
 
 function extractDiv(html: string, className: string): string | null {
-  const regex = new RegExp(`class="${className}"[^>]*>([\\s\\S]*?)</div>`);
+  // [^"]* permite classes adicionais do plugin (ex.: "fpf-equipa fpf-fora is-winner")
+  const regex = new RegExp(`class="${className}[^"]*"[^>]*>([\\s\\S]*?)</div>`);
   const match = html.match(regex);
   return match ? stripHtmlTags(match[1]) : null;
 }
 
 /** Variante de extractDiv que devolve o HTML bruto (para extrair imagens). */
 function extractDivHtml(html: string, className: string): string | null {
-  const regex = new RegExp(`class="${className}"[^>]*>([\\s\\S]*?)</div>`);
+  const regex = new RegExp(`class="${className}[^"]*"[^>]*>([\\s\\S]*?)</div>`);
   const match = html.match(regex);
   return match ? match[1] : null;
 }
@@ -181,7 +182,8 @@ function parseStandings(html: string): StandingRow[] {
     const trMatches = [...tableMatch[1].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)];
 
     trMatches.forEach((trMatch) => {
-      const cells = [...trMatch[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g)].map((cell) =>
+      const rowHtml = trMatch[1];
+      const cells = [...rowHtml.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g)].map((cell) =>
         stripHtmlTags(cell[1]),
       );
 
@@ -201,7 +203,8 @@ function parseStandings(html: string): StandingRow[] {
       rows.push({
         teamId: teamName,
         teamName,
-        teamLogo: '',
+        // A tabela do site inclui o emblema da equipa na linha (desde nov/2026)
+        teamLogo: extractTeamLogo(rowHtml) ?? '',
         played: toInt(played),
         won: toInt(won),
         drawn: toInt(drawn),

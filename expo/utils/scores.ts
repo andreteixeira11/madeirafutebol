@@ -16,6 +16,7 @@ import {
 import {
   buildFpfMatches,
   decodeHtmlEntities,
+  FpfRoundData,
   parseFpfPage,
 } from '@/utils/fpfParser';
 
@@ -27,26 +28,17 @@ export interface CompetitionInfo {
 }
 
 /**
- * Fonte de dados:
- * - Lista de competições (nomes/logos): API /wp-json/mf/v3/competitions do site.
- * - Jogos, resultados e classificação: HTML renderizado pelo plugin
- *   "FPF Jogos Madeira" nas páginas /competicoes/{slug}/ (dados de resultados.fpf.pt).
- *   A API antiga /mf/v3/matches deixou de ter dados.
+ * Fonte de dados (desde a reestruturação do site em novembro de 2026):
+ * - Tudo vem do HTML renderizado pelo plugin "FPF Jogos Madeira" nas páginas
+ *   /competicao/{slug}/ (dados de resultados.fpf.pt): jogos, resultados,
+ *   classificação, emblemas das equipas e logos das competições.
+ * - A API antiga /wp-json/mf/v3/* (competições, equipas) foi desligada pelo site.
+ * - A lista de competições/nomes/logos vem do manifesto local (fpfCompetitions.ts).
  */
-const DEFAULT_API_BASES = [
-  'https://madeirafutebol.com/wp-json/mf/v3',
-  'https://www.madeirafutebol.com/wp-json/mf/v3',
-] as const;
-
-const envApiBase = process.env.EXPO_PUBLIC_RORK_API_BASE_URL?.trim() ?? '';
 
 // Proxy server-side (Cloudflare Worker): contorna o CORS no preview web e
 // reduz a carga no site em caso de falha do fetch direto.
 const PROXY_BASE = process.env.EXPO_PUBLIC_RORK_FUNCTIONS_URL?.trim() ?? '';
-
-const API_BASES = [envApiBase, ...DEFAULT_API_BASES].filter(
-  (value, index, array) => value.length > 0 && array.indexOf(value) === index,
-);
 
 const HTTP_HEADERS: Record<string, string> =
   Platform.OS === 'web'
@@ -95,54 +87,6 @@ export function parseMatchDate(dateValue: string | null | undefined): Date | nul
   return parseApiDate(dateValue);
 }
 
-async function fetchApiJson<T>(path: string): Promise<T> {
-  let lastError: Error | null = null;
-
-  for (const baseUrl of API_BASES) {
-    const url = `${baseUrl}${path}`;
-
-    try {
-      const response = await fetch(url, { method: 'GET', headers: HTTP_HEADERS });
-
-      if (!response.ok) {
-        lastError = new Error(`Failed to fetch ${path}: ${response.status}`);
-        continue;
-      }
-
-      return (await response.json()) as T;
-    } catch (error) {
-      const normalizedError = error instanceof Error ? error : new Error('Unknown request error');
-      lastError = normalizedError;
-    }
-  }
-
-  // Fallback: proxy server-side (resolve CORS no preview web / falhas diretas)
-  try {
-    return (await fetchViaProxy(path)) as T;
-  } catch (proxyError) {
-    lastError = proxyError instanceof Error ? proxyError : new Error('Proxy request error');
-  }
-
-  throw lastError ?? new Error(`Failed to fetch ${path}`);
-}
-
-/** Fallback via proxy Rork (usado quando o fetch direto falha, p. ex. CORS no web). */
-async function fetchViaProxy(path: string): Promise<unknown> {
-  if (!PROXY_BASE) throw new Error('No proxy base configured');
-
-  const [pathname, query] = path.split('?');
-  const response = await fetch(
-    `${PROXY_BASE}/fpf${pathname}${query ? `?${query}` : ''}`,
-    { method: 'GET', headers: { Accept: 'application/json' } },
-  );
-
-  if (!response.ok) {
-    throw new Error(`Proxy failed for ${path}: ${response.status}`);
-  }
-
-  return (await response.json()) as unknown;
-}
-
 // ---------------------------------------------------------------------------
 // Páginas HTML do site (plugin FPF Jogos Madeira)
 // ---------------------------------------------------------------------------
@@ -151,7 +95,7 @@ const PAGE_CACHE_TTL = 30 * 1000;
 const pageCache = new Map<string, { html: string; at: number }>();
 
 async function fetchFpfPage(slug: string): Promise<string> {
-  const url = `${FPF_SITE_BASE}/competicoes/${slug}/`;
+  const url = `${FPF_SITE_BASE}/competicao/${slug}/`;
   const cached = pageCache.get(slug);
   const now = Date.now();
 
@@ -198,65 +142,33 @@ async function fetchFpfMatchesForCompetition(competitionId: number): Promise<API
   const meta = getFpfMetaForId(competitionId);
   if (!meta) return [];
 
-  const [html, teams] = await Promise.all([
-    fetchFpfPage(meta.slug),
-    fetchTeamsForCompetition(competitionId),
-  ]);
-
+  const html = await fetchFpfPage(meta.slug);
   const page = parseFpfPage(html);
   const matches = buildFpfMatches(page.rounds, competitionId);
-  const withLogos = attachMatchLogos(matches, buildTeamLogoMap(teams));
 
   // Supertaças: jogo único — sem título de jornada nem eliminatória
-  if (!isSuperCupName(meta.name)) return withLogos;
+  if (!isSuperCupName(meta.name)) return matches;
 
-  return withLogos.map((match) => ({ ...match, matchday: 0, round_label: undefined }));
+  return matches.map((match) => ({ ...match, matchday: 0, round_label: undefined }));
 }
 
 // ---------------------------------------------------------------------------
-// Equipas e logotipos (API /wp-json/mf/v3/teams do site)
+// Emblemas (extraídos do HTML: jogos e tabela de classificação)
+// A API de equipas /wp-json/mf/v3/teams foi desligada pelo site em nov/2026.
 // ---------------------------------------------------------------------------
 
-interface ApiTeam {
-  id: number;
-  name: string;
-  logo: string;
-}
+/** Mapa nome→logo a partir dos jogos já analisados de uma página. */
+function buildMatchLogoMap(rounds: FpfRoundData[]): Map<string, string> {
+  const logoMap = new Map<string, string>();
 
-const TEAMS_CACHE_TTL = 10 * 60 * 1000;
-const teamsCache = new Map<number, { teams: ApiTeam[]; at: number }>();
+  rounds.forEach((round) => {
+    round.matches.forEach((match) => {
+      if (match.homeLogo && match.home) logoMap.set(normalizeTeamKey(match.home), match.homeLogo);
+      if (match.awayLogo && match.away) logoMap.set(normalizeTeamKey(match.away), match.awayLogo);
+    });
+  });
 
-/** Equipas de uma competição (nomes + logos). Falha devolve lista vazia (fallback: iniciais). */
-async function fetchTeamsForCompetition(competitionId: number): Promise<ApiTeam[]> {
-  const cached = teamsCache.get(competitionId);
-  const now = Date.now();
-
-  if (cached && now - cached.at < TEAMS_CACHE_TTL) {
-    return cached.teams;
-  }
-
-  let teams: ApiTeam[] = [];
-
-  try {
-    const raw = await fetchApiJson<unknown>(`/teams?competition_id=${competitionId}`);
-
-    if (Array.isArray(raw)) {
-      teams = (raw as unknown[])
-        .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
-        .map((item) => ({
-          id: Number(item.id ?? 0),
-          name: decodeHtmlEntities(getSafeString(item.name)),
-          logo: getSafeString(item.logo),
-        }))
-        .filter((team) => team.name.length > 0);
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'unknown error';
-    console.log(`[Teams] Fetch failed for competition ${competitionId}: ${message}`);
-  }
-
-  teamsCache.set(competitionId, { teams, at: now });
-  return teams;
+  return logoMap;
 }
 
 /** Chave de comparação de nomes de equipas: sem acentos, pontuação ou maiúsculas. */
@@ -267,19 +179,6 @@ function normalizeTeamKey(value: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
-}
-
-function buildTeamLogoMap(teams: ApiTeam[]): Map<string, string> {
-  const logoMap = new Map<string, string>();
-
-  teams.forEach((team) => {
-    if (!team.logo) return;
-    // A API devolve miniaturas (-32x32); a versão original existe sem o sufixo
-    const fullSize = team.logo.replace(/-\d+x\d+(\.\w+)$/, '$1');
-    logoMap.set(normalizeTeamKey(team.name), fullSize);
-  });
-
-  return logoMap;
 }
 
 /**
@@ -316,29 +215,6 @@ function attachMatchLogos(matches: APIMatch[], logoMap: Map<string, string>): AP
 // ---------------------------------------------------------------------------
 // Utilitários
 // ---------------------------------------------------------------------------
-
-function normalizeCompetitionsPayload(raw: unknown): Record<string, unknown>[] {
-  if (Array.isArray(raw)) {
-    return raw.filter((item) => !!item && typeof item === 'object') as Record<string, unknown>[];
-  }
-
-  if (!raw || typeof raw !== 'object') return [];
-
-  const payload = raw as Record<string, unknown>;
-  const candidates = [payload.competitions, payload.items, payload.data, payload.results];
-
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate)) {
-      return candidate.filter((item) => !!item && typeof item === 'object') as Record<string, unknown>[];
-    }
-  }
-
-  return [];
-}
-
-function getSafeString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : fallback;
-}
 
 function normalizeText(value: string): string {
   return decodeHtmlEntities(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
@@ -453,32 +329,16 @@ export function getCompetitionPopularityOrder(competition: CompetitionInfo): num
   return getFeaturedCompetitionMeta(competition).order;
 }
 
+/**
+ * Lista de competições (nomes/logos) a partir do manifesto local — a API
+ * /wp-json/mf/v3/competitions foi desligada pelo site em novembro de 2026.
+ */
 export async function fetchCompetitionsLogos(): Promise<CompetitionInfo[]> {
-  try {
-    const raw = await fetchApiJson<unknown>('/competitions');
-    const data = normalizeCompetitionsPayload(raw);
-
-    const mapped = data.map((item: Record<string, unknown>) => ({
-      id: Number(item.id ?? 0),
-      title: decodeHtmlEntities(getSafeString(item.name, getSafeString(item.title, 'Competição'))),
-      logo: getSafeString(item.logo),
-      permalink: getSafeString(item.permalink),
-    }));
-
-    if (mapped.length > 0) {
-      return mapped;
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'unknown error';
-    console.log(`[Competitions] API competitions failed (${message}), using local manifest`);
-  }
-
-  // Fallback: manifesto local das competições do site
   return FPF_COMPETITIONS.map((meta) => ({
     id: meta.id,
     title: meta.name,
     logo: meta.logo ?? '',
-    permalink: `${FPF_SITE_BASE}/competicoes/${meta.slug}/`,
+    permalink: `${FPF_SITE_BASE}/competicao/${meta.slug}/`,
   }));
 }
 
@@ -580,18 +440,27 @@ function dedupeMatches(matches: APIMatch[]): APIMatch[] {
 // ---------------------------------------------------------------------------
 
 export async function fetchAllMatches(): Promise<APIMatch[]> {
-  const settled = await Promise.allSettled(FPF_RESULTS_FEED_IDS.map((id) => fetchFpfMatchesForCompetition(id)));
+  // Concorrência limitada: uma rajada de 48 pedidos simultâneos faz o site
+  // upstream devolver 502/508 e o feed ficava vazio.
+  const FEED_CONCURRENCY = 5;
+  const ids = FPF_RESULTS_FEED_IDS;
 
   const matches: APIMatch[] = [];
   let lastError: unknown = null;
+  let cursor = 0;
 
-  settled.forEach((result) => {
-    if (result.status === 'fulfilled') {
-      matches.push(...result.value);
-    } else {
-      lastError = result.reason;
+  const worker = async () => {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      try {
+        matches.push(...(await fetchFpfMatchesForCompetition(id)));
+      } catch (error) {
+        lastError = error;
+      }
     }
-  });
+  };
+
+  await Promise.all(Array.from({ length: Math.min(FEED_CONCURRENCY, ids.length) }, worker));
 
   if (matches.length === 0 && lastError) {
     const message = lastError instanceof Error ? lastError.message : 'unknown error';
@@ -622,13 +491,12 @@ export async function fetchCompetitionStandings(competitionId: number): Promise<
   const meta = getFpfMetaForId(competitionId);
   if (!meta) return [];
 
-  const [html, teams] = await Promise.all([
-    fetchFpfPage(meta.slug),
-    fetchTeamsForCompetition(competitionId),
-  ]);
+  const html = await fetchFpfPage(meta.slug);
   const page = parseFpfPage(html);
-  const logoMap = buildTeamLogoMap(teams);
 
+  // A tabela do site já traz o emblema de cada equipa na linha; jogos da mesma
+  // página servem de reserva para as linhas sem emblema.
+  const logoMap = buildMatchLogoMap(page.rounds);
   if (logoMap.size === 0) return page.standings;
 
   return page.standings.map((row) => ({
@@ -654,12 +522,9 @@ export async function fetchCompetitionDetail(
     };
   }
 
-  const [html, teams] = await Promise.all([
-    fetchFpfPage(meta.slug),
-    fetchTeamsForCompetition(competitionId),
-  ]);
+  const html = await fetchFpfPage(meta.slug);
   const page = parseFpfPage(html);
-  const logoMap = buildTeamLogoMap(teams);
+  const logoMap = buildMatchLogoMap(page.rounds);
 
   // Taças: nome com "taça"/"cup" ou rondas todas sem número (só títulos de eliminatória)
   const isCupFormat =

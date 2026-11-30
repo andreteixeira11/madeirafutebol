@@ -232,7 +232,7 @@ export const FEATURED_COMPETITIONS: FeaturedCompetition[] = [
   { id: 2161, shortName: 'Campeonato de Portugal', order: 2, category: 'seniores', aliases: ['campeonato de portugal'] },
   { id: 27629, shortName: 'Liga Next Gen', order: 3, category: 'seniores', aliases: ['liga revelação', 'liga revelacao', 'liga next gen'] },
   { id: 73839, shortName: 'Divisão de Honra Regional', order: 4, category: 'regionais', aliases: ['divisão de honra regional', 'divisao de honra regional', 'divisão de honra', 'divisao honra regional'] },
-  { id: 2, shortName: 'Campeonato Regional 1 Divisão Seniores', order: 5, category: 'regionais', aliases: ['campeonato regional 1 divisao seniores', 'campeonato regional 1 divisão seniores', '1ª divisão seniores', '1ª divisao seniores', '1.ª divisão seniores', '1.ª divisao seniores'] },
+  { id: 900003, shortName: 'Campeonato Regional 1 Divisão Seniores', order: 5, category: 'regionais', aliases: ['campeonato regional 1 divisao seniores', 'campeonato regional 1 divisão seniores', '1ª divisão seniores', '1ª divisao seniores', '1.ª divisão seniores', '1.ª divisao seniores'] },
   { shortName: 'Campeonato Nacional BPI', order: 6, category: 'seniores', aliases: ['campeonato nacional bpi', 'bpi'] },
   { shortName: 'Femininos Regionais', order: 7, category: 'femininos', aliases: ['femininos regionais', 'regional feminino'] },
   { shortName: 'Futsal', order: 8, category: 'futsal', aliases: ['futsal'] },
